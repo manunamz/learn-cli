@@ -1,0 +1,10 @@
+.DS_Store
+*.log
+*.tmp.*
+.env
+.env.*
+!.env.example
+# demo-making leftovers (the finished files live in media/)
+demo/frames/
+demo/out/
+demo/node_modules/

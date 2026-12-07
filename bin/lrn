@@ -1,0 +1,400 @@
+#!/usr/bin/env bash
+# lrn: say what you want to do in plain words; get the terminal command, and learn what it means.
+#
+#   lrn search file content in this directory for a given substring --with grep
+#
+# This is plain bash + awk on purpose: everything lrn does, it does with the same
+# commands it teaches. Curious how a part works? Read lib/, or ask: lrn <goal> --with awk
+set -u
+
+# Find our own folder, even when bin/lrn is a symlink in ~/.local/bin or /usr/local/bin.
+src=${BASH_SOURCE[0]}
+while [ -L "$src" ]; do
+    dir=$(cd -P "$(dirname "$src")" && pwd)
+    src=$(readlink "$src")
+    case $src in /*) ;; *) src=$dir/$src ;; esac
+done
+LRN_HOME=$(cd -P "$(dirname "$src")/.." && pwd)
+LRN_VERSION=0.1.0
+
+for part in common index answer llm menus setup drill personal; do . "$LRN_HOME/lib/$part.sh"; done
+
+# Is the first word a subcommand here, or the start of a question?
+subcommand_use() {
+    local words=0 a next=${2:-}
+    for a in "${@:2}"; do case $a in --all) ;; *) words=$((words + 1)) ;; esac; done
+    case $1 in
+        setup|update|browse|menu|version) [ $words = 0 ] ;;
+        list|ls-commands|help) [ $words -le 1 ] ;;
+        add-page) true ;;
+        config)
+            [ $words = 0 ] || [ "$next" = help ] || [ -n "$(setting_row "$next")" ] ||
+                [ -n "$(closest "$next" $(printf '%s\n' "$SETTINGS" | cut -d'|' -f1))" ] ;;
+        drill|practice)
+            [ $words = 0 ] && return 0
+            case $next in list|ls|add|done|mastered|got|rm|remove|delete|edit|path|archive|help|-h|--help) return 0 ;; esac
+            [ -n "$(closest "$next" list add done rm edit path archive help)" ] ;;
+        *) false ;;
+    esac
+}
+
+usage_hint() { say "  ${D}try:${N} lrn help"; exit 2; }
+
+main() {
+    local goal='' tool='' mode='' top=3 long=0 json=0 copy=0 listen=0 do_goal='' show_prompt=0
+    LRN_ARGS=("$@")
+
+    # Subcommands only count as the first word, and only when used like one:
+    # "lrn list files" opens a menu, "lrn list files sorted by size" is a question.
+    case "${1:-}" in
+        ''|-h|--help|-help|'?'|h) show_help; exit 0 ;;
+        --version|-v) echo "lrn $LRN_VERSION"; exit 0 ;;
+    esac
+    subcommand_use "$@" && case $1 in
+        help) shift; help_topic "${1:-}"; exit 0 ;;
+        version) echo "lrn $LRN_VERSION"; exit 0 ;;
+        setup) run_setup; exit 0 ;;
+        update) update_tldr; update_local; rm -f "$LRN_DATA/shortcuts.files"; say "${G}✓${N} re-scanned installed commands"; ensure_seed; exit 0 ;;
+        list|ls-commands) shift; ensure_seed; list_commands "$@"; exit $? ;;
+        browse|menu) ensure_seed; ensure_local; browse; exit 0 ;;
+        config) shift; show_or_set_config "$@"; exit 0 ;;
+        add-page) shift; add_page "$@"; exit $? ;;
+        drill|practice) shift; ensure_seed; ensure_local; drill_main "$@"; exit $? ;;
+    esac
+
+    while [ $# -gt 0 ]; do
+        case $1 in
+            # --with grep. Also accepted: --how, --using, --tool (old or guessable names).
+            --with|-w|--how|--using|--tool)  tool=${2:-}; shift ;;
+            --with=*|--how=*|--using=*|--tool=*) tool=${1#*=} ;;
+            --do|--goal) do_goal=${2:-}; shift ;;
+            --do=*|--goal=*) do_goal=${1#*=} ;;
+            --mode|-m)   mode=${2:-}; shift ;;
+            --mode=*)    mode=${1#*=} ;;
+            --top|-n)    top=${2:-3}; shift ;;
+            --top=*)     top=${1#*=} ;;
+            --long)      long=1 ;;
+            --json)      json=1 ;;
+            --copy|-c)   copy=1 ;;
+            --listen|-l) listen=1 ;;
+            --show-prompt) show_prompt=1 ;;
+            --help|-h)   show_help; exit 0 ;;
+            --)          shift; goal="$goal $*"; break ;;
+            -*)          unknown_option "$1" ;;       # offers a fix, or skips it
+            *)           goal="$goal $1" ;;
+        esac
+        shift
+    done
+    goal=$(printf '%s' "${do_goal:-$goal}" | sed 's/^ *//; s/ *$//')
+    case $top in ''|*[!0-9]*|0) warn "--top wants a number, like --top 5. Using 3."; top=3 ;; esac
+
+    first_run_check
+    ensure_seed
+    ensure_local
+
+    if [ $listen = 1 ]; then
+        goal=$(listen_for_goal)
+        # Voice didn't work out? In a terminal, typing is always a fine plan B.
+        if [ -z "$goal" ] && [ -t 0 ]; then
+            printf '  Type it instead: ' >&2
+            read -r goal || goal=''
+        fi
+        [ -n "$goal" ] || exit 1
+    fi
+    [ -n "$goal" ] || { [ -n "$tool" ] && { about_command "$tool"; exit 0; }; show_help; exit 0; }
+
+    # A single word: a command to learn about, a mistyped subcommand, or a tiny goal.
+    case $goal in
+        *' '*) ;;
+        *)
+            if valid_cmd_name "$goal" && { is_installed "$goal" || has_examples "$goal" || shortcut "$goal" >/dev/null; }; then
+                about_command "$goal"; exit 0
+            fi
+            local guess
+            guess=$(closest "$goal" $SUBCOMMANDS $FAMILIAR)
+            if [ -n "$guess" ]; then
+                did_you_mean "lrn $guess" && rerun_with "$goal" "$guess"
+                [ -t 0 ] || exit 2
+                say "  ${D}Okay, looking for \"$goal\" as a description instead.${N}"
+            fi
+            ;;
+    esac
+
+    # "… using grep" / "… with grep" at the end picks the tool, like --with.
+    if [ -z "$tool" ]; then
+        local last prev
+        last=${goal##* }; prev=${goal% *}; prev=${prev##* }
+        case $prev in using|with|via)
+            if valid_cmd_name "$last" && { is_installed "$last" || has_examples "$last"; }; then
+                tool=$last; goal=${goal% * *}
+            fi ;;
+        esac
+    fi
+    if [ -n "$tool" ] && ! is_installed "$tool"; then
+        if ! valid_cmd_name "$tool"; then
+            warn "--with wants a command name, like --with grep. Letting lrn pick instead."
+            tool=''
+        elif has_examples "$tool" || has_man "$tool"; then
+            warn "'$tool' isn't installed here, but I'll show you anyway."
+        else
+            # No such command anywhere: a typo, most likely. Use the closest real one, or none.
+            local fix
+            fix=$(closest "$tool" $FAMILIAR $(installed_names))
+            if [ -n "$fix" ]; then
+                warn "there's no command called '$tool'. Using ${B}$fix${N} (closest match)."
+                tool=$fix
+            else
+                warn "there's no command called '$tool', so lrn will pick one."
+                tool=''
+            fi
+        fi
+    fi
+
+    # Peek behind the curtain: the exact text an AI mode would send. Nothing leaves your machine.
+    if [ $show_prompt = 1 ]; then
+        build_prompt "$goal" "$tool" "$(fuzzy_answer "$goal" "$tool" "$top" "$long")"
+        exit 0
+    fi
+
+    mode=${mode:-${LRN_MODE:-$(config_get mode fuzzy)}}
+    local records
+    records=$(answer "$goal" "$tool" "$mode" "$top" "$long")
+    if [ -z "$records" ] || ! printf '%s\n' "$records" | grep -q '^R'; then
+        if [ $json = 1 ]; then echo '{"command": null}'; exit 1; fi
+        say ""
+        say "  I couldn't find a command for that. A few things to try:"
+        say "    • fewer, plainer words:   ${C}lrn copy folder${N}"
+        say "    • name the tool:          ${C}lrn $goal --with <command>${N}"
+        say "    • look around:            ${C}lrn list${N}  or  ${C}lrn browse${N}"
+        [ "$mode" = fuzzy ] && say "    • ask an AI instead:      ${C}lrn setup${N}  (Claude or your own agent)"
+        [ -s "$LRN_DATA/tldr.tsv" ] || say "    • get more examples:      ${C}lrn update${N}"
+        say ""
+        exit 1
+    fi
+
+    # Already have an alias that does this? Say so: it's yours, and shorter.
+    local mine
+    mine=$(shortcut_for "$(printf '%s\n' "$records" | awk -F'\t' '$1 == "R" { print $2; exit }')")
+    if [ -n "$mine" ]; then
+        local sname skind splace
+        IFS=$'\t' read -r sname skind splace <<< "$mine"
+        records=$records$'\n'"N"$'\t'"you already have a shortcut for this: $sname (your $skind, $(where_text "$splace"))"
+    fi
+
+    if [ $json = 1 ]; then printf '%s\n' "$records" | records_to_json
+    else
+        # Footer: where to read more about the main command.
+        local page
+        page=$(printf '%s\n' "$records" | awk -F'\t' '$1 == "R" { p = $5; if (p == "" || p == "-") { split($2, w, " "); p = w[1] }; print p; exit }')
+        { printf '%s\n' "$records"; valid_cmd_name "$page" && printf 'M\t%s\n' "$(more_hint "$page")"; } | print_records | fit
+    fi
+
+    # Drill: remember the answer, maybe add it to the list, and mention cards that are due.
+    if [ $json = 0 ]; then
+        drill_note_lookup "$(printf '%s\n' "$records" | awk -F'\t' '$1 == "R" { print $2; exit }')" \
+                          "$(printf '%s\n' "$records" | awk -F'\t' '$1 == "R" { print $3; exit }')" "$copy" \
+                          "$(printf '%s\n' "$records" | awk -F'\t' '$1 == "R" { print $4; exit }')"
+        local due
+        due=$(drill_due_count)
+        [ "$due" -gt 0 ] && say "  ${D}📋 $due drill card(s) due — practice with:${N} lrn drill" && say ""
+        nudge_update
+    fi
+
+    if [ $copy = 1 ]; then
+        printf '%s' "$records" | awk -F'\t' '$1 == "R" { printf "%s", $2; exit }' | copy_to_clipboard &&
+            say "  ${G}✓${N} copied — paste it with ⌘V / Ctrl+Shift+V" ||
+            warn "no clipboard tool found (pbcopy, wl-copy or xclip)"
+    fi
+}
+
+# Fuzzy search always runs: it's the answer in fuzzy mode and the grounding for the AI modes.
+answer() {   # answer goal tool mode top long
+    local goal=$1 tool=$2 mode=$3 top=$4 long=$5 fuzzy ai prompt
+    fuzzy=$(fuzzy_answer "$goal" "$tool" "$top" "$long")
+    case $mode in
+        fuzzy) printf '%s\n' "$fuzzy"; return ;;
+        api|agent) ;;
+        *) warn "the mode '$mode' doesn't exist (it's fuzzy, api or agent). Using fuzzy."
+           printf '%s\n' "$fuzzy"; return ;;
+    esac
+    prompt=$(build_prompt "$goal" "$tool" "$fuzzy")
+    [ -t 2 ] && printf '  %sasking %s…%s\r' "$D" "$( [ "$mode" = api ] && echo Claude || config_get agent_command 'claude -p')" "$N" >&2
+    if [ "$mode" = api ]; then ai=$(api_answer "$prompt"); else ai=$(agent_answer "$prompt"); fi
+    [ -t 2 ] && printf '\033[2K' >&2
+    if [ -z "$ai" ]; then
+        warn "falling back to offline matching"
+        printf '%s\n' "$fuzzy"
+        return
+    fi
+    # Point "more: man …" at the first installed command in the answer (not "for" or "sudo").
+    local ai_cmd word page=''
+    ai_cmd=$(printf '%s\n' "$ai" | awk -F'\t' '$1 == "R" { print $2; exit }')
+    set -f
+    for word in $(printf '%s' "$ai_cmd" | tr ';|&()' '     '); do
+        [ "$word" != sudo ] && is_installed "$word" && { page=$word; break; }
+    done
+    set +f
+    printf '%s\n' "$ai" | awk -F'\t' -v OFS='\t' -v page="${page:--}" '$1 == "R" { $5 = page } { print }'
+    # Keyword matches that use the same tool become "other ways"; unrelated ones are noise.
+    printf '%s\n' "$fuzzy" | awk -F'\t' -v ai=" $ai_cmd " -v max=$((top - 1)) '
+        ($1 == "R" || $1 == "A") && $2 != substr(ai, 2, length(ai) - 2) && n < max {
+            split($2, w, " ")
+            if (index(ai, " " w[1] " ")) { n++; print "A\t" $2 "\t" $3 }
+        }'
+}
+
+listen_for_goal() {
+    local voice heard
+    voice=$(config_get voice_command "$LRN_HOME/scripts/lrn-listen")
+    say "  ${C}●${N} listening… say what you want to do, then pause."
+    if ! heard=$(LRN_WHISPER_MODEL=$(config_get whisper_model "$LRN_DATA/ggml-base.en.bin") sh -c "$voice"); then
+        warn "voice input isn't working yet. Set it up with: lrn setup"
+        return 0
+    fi
+    heard=$(printf '%s' "$heard" | sed 's/[.?!]*$//')
+    [ -n "$heard" ] || { warn "didn't catch that. Try again, a bit closer to the mic?"; return 0; }
+    say "  ${D}heard:${N} $heard"
+    printf '%s' "$heard"
+}
+
+first_run_check() {
+    [ -f "$LRN_CONFIG" ] && return
+    if [ -t 0 ] && [ -t 2 ]; then
+        run_setup
+    else
+        config_set mode fuzzy      # no one to ask; offline mode is a safe start
+    fi
+}
+
+unknown_option() {
+    local guess
+    guess=$(closest "${1%%=*}" --with --do --goal --mode --top --long --json --copy --listen --help)
+    say "${Y}lrn:${N} I don't know the option ${1%%=*}."
+    if [ -n "$guess" ] && did_you_mean "$guess"; then
+        rerun_with "${1%%=*}" "$guess"
+    fi
+    [ -t 0 ] || usage_hint
+    say "  ${D}Skipping it. (All options: lrn help)${N}"
+}
+
+# Run lrn again with one word swapped, after a "yes" to "did you mean".
+# ("--wiht=grep" → "--with=grep": an option keeps its value.)
+rerun_with() {   # rerun_with wrong right
+    local a fixed=() done=0
+    for a in ${LRN_ARGS[@]+"${LRN_ARGS[@]}"}; do
+        if [ $done = 0 ] && { [ "$a" = "$1" ] || [ "${a%%=*}" = "$1" ]; }; then
+            a=$2${a#"$1"}
+            done=1
+        fi
+        fixed+=("$a")
+    done
+    exec "$LRN_HOME/bin/lrn" ${fixed[@]+"${fixed[@]}"}
+}
+
+# Every setting: name | default | what it does | allowed values (empty = anything)
+SETTINGS='mode|fuzzy|how lrn answers: fuzzy (offline), api (Claude), agent (your own AI tool)|fuzzy api agent
+model|claude-opus-5-5|the Claude model api mode uses|
+effort|low|how hard Claude thinks in api mode (more = slower, better)|low medium high xhigh max
+api_key||your Claude API key (or set ANTHROPIC_API_KEY instead)|
+agent_command|claude -p|the AI command agent mode sends questions to|
+voice_command|(built in)|a command that records you and prints what you said|
+whisper_model|~/.local/share/lrn/ggml-base.en.bin|the speech model the built-in voice command uses|
+drill_size|10|how many commands to learn at once|number
+drill_auto|on|add commands you look up a few times to your drill list|on off
+drill_auto_after|2|how many lookups before that happens|number
+drill_history|off|count using a command in your own terminal as a review|on off
+drill_shell|auto|your shell, for history and shortcuts (auto = the one your terminal runs)|auto zsh bash fish
+shortcuts|shell|where lrn finds your aliases: shell (asks your shell), files (reads ~/.zshrc and friends), off|shell files off
+drill_history_file|(that shell'"'"'s usual file)|read this history file instead|
+drill_file|~/.config/lrn/DRILL.md|where your drill list lives|'
+
+setting_row() { printf '%s\n' "$SETTINGS" | awk -F'|' -v k="$1" '$1 == k { print; exit }'; }
+
+show_or_set_config() {
+    local key=${1:-} value=${2:-} row allowed
+    if [ -z "$key" ] || [ "$key" = help ]; then
+        config_screen
+        return
+    fi
+    row=$(setting_row "$key")
+    if [ -z "$row" ]; then
+        local guess
+        guess=$(closest "$key" $(printf '%s\n' "$SETTINGS" | cut -d'|' -f1))
+        warn "there's no setting called '$key'."
+        if [ -n "$guess" ] && did_you_mean "lrn config $guess${2:+ $2}"; then
+            show_or_set_config "$guess" "${@:2}"
+            return
+        fi
+        config_screen
+        return
+    fi
+    if [ $# -lt 2 ]; then          # lrn config mode → just that one
+        printf '%s\n' "$row" | config_rows | fit >&2
+        allowed=$(printf '%s' "$row" | cut -d'|' -f4)
+        local choices='<value>'
+        [ -n "$allowed" ] && choices="<$(printf '%s' "$allowed" | tr ' ' '|')>"
+        say "  ${D}change it:${N} lrn config $key $choices  ·  ${D}back to default:${N} lrn config $key default"
+        say ""
+        return
+    fi
+    if [ "$value" = default ] || [ "$value" = reset ]; then
+        config_set "$key" ''
+        say "${G}✓${N} $key is back to its default"
+        return
+    fi
+    allowed=$(printf '%s' "$row" | cut -d'|' -f4)
+    case $allowed in
+        '') ;;
+        number) case $value in ''|*[!0-9]*) warn "$key wants a number, like: lrn config $key 10"; return ;; esac ;;
+        *) case " $allowed " in *" $value "*) ;; *) warn "$key can be: $(printf '%s' "$allowed" | sed 's/ /, /g')"; return ;; esac ;;
+    esac
+    config_set "$key" "$value"
+    say "${G}✓${N} $key set"
+    # Turning on history credit: say which history it reads, and how to make it notice sooner.
+    if [ "$key" = drill_history ] && [ "$value" = on ]; then
+        say "  ${D}reading:${N} $(tilde "$(drill_history_file)")  ${D}($(drill_shell); change with lrn config drill_shell)${N}"
+        history_tip offer
+    fi
+}
+
+config_screen() {
+    say ""
+    say "  ${B}Settings${N}  ${D}(saved in $(tilde "$LRN_CONFIG"))${N}"
+    printf '%s\n' "$SETTINGS" | config_rows | fit >&2
+    say "  ${D}see one:${N} lrn config mode  ·  ${D}change:${N} lrn config mode api  ·  ${D}undo:${N} lrn config mode default"
+    say "  ${D}your downloads and indexes:${N} $(tilde "$LRN_DATA")"
+    say ""
+}
+
+config_rows() {   # rows of $SETTINGS on stdin → name, current value, what it does
+    local name def what allowed cur
+    while IFS='|' read -r name def what allowed; do
+        cur=$(config_get "$name")
+        if [ "$name" = api_key ]; then
+            if [ -n "${ANTHROPIC_API_KEY:-}" ]; then cur='(from ANTHROPIC_API_KEY)'; elif [ -n "$cur" ]; then cur='(saved, hidden)'; fi
+        fi
+        if [ -n "$cur" ]; then printf '  %-19s %s%s%s\n' "$name" "$B" "$cur" "$N"
+        else printf '  %-19s %s%s (default)%s\n' "$name" "$D" "${def:-not set}" "$N"
+        fi
+        printf '      %s%s%s\n' "$D" "$what" "$N"
+    done
+    echo
+}
+
+# lrn help <topic>
+help_topic() {
+    case $1 in
+        '') show_help ;;
+        drill|practice) drill_help ;;
+        config|settings) config_screen ;;
+        list|browse|menu|menus) list_help ;;
+        *)
+            if valid_cmd_name "$1" && { is_installed "$1" || has_examples "$1"; }; then
+                about_command "$1"     # "lrn help tar" probably means: tell me about tar
+            else
+                show_help
+            fi ;;
+    esac
+}
+
+main "$@"

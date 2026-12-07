@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# lrn-listen: record until you stop talking, then print what you said.
+# Used by `lrn --listen`; swap in your own with:  lrn config voice_command '<cmd>'
+# (any command that prints the transcript on stdout works)
+#
+# Needs: sox (`rec`) to record and whisper.cpp (`whisper-cli`) to transcribe.
+#   brew install sox whisper-cpp
+set -euo pipefail
+
+model=${LRN_WHISPER_MODEL:-${XDG_DATA_HOME:-$HOME/.local/share}/lrn/ggml-base.en.bin}
+command -v rec >/dev/null || { echo "lrn-listen: needs sox (brew install sox, or your package manager's sox)" >&2; exit 1; }
+command -v whisper-cli >/dev/null || { echo "lrn-listen: needs whisper.cpp (brew install whisper-cpp, or build it: https://github.com/ggml-org/whisper.cpp)" >&2; exit 1; }
+[ -f "$model" ] || { echo "lrn-listen: no speech model at $model (run: lrn setup)" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+wav=$tmp/speech.wav
+trap 'rm -rf "$tmp"' EXIT
+
+# 16 kHz mono is what whisper wants. The `silence` effect starts recording at the
+# first sound and stops after 2 seconds of quiet; `trim 0 20` caps it at 20 seconds.
+rec -q -c 1 -r 16000 -b 16 "$wav" silence 1 0.1 2% 1 2.0 2% trim 0 20
+
+# -nt: no timestamps, -np: no progress chatter. Then squeeze it onto one line.
+whisper-cli -m "$model" -f "$wav" -nt -np 2>/dev/null | tr '\n' ' ' | sed 's/^ *//; s/ *$//; s/\[[A-Z_ ]*\]//g'
+echo

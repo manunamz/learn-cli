@@ -1,0 +1,4 @@
+# test/run.sh builds a pretend home folder at $tmp/home; these are its paths, not a real one
+/home/code/
+/home/.dots/
+/home/.bdots/
